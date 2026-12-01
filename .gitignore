@@ -1,0 +1,11 @@
+*.egg-info/
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+node_modules/
+.env*
+!.env.example
+.claude/settings.local.json
+TASKS.md

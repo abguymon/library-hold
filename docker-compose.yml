@@ -1,0 +1,70 @@
+# Pinned so volume names stay `library-hold_*` regardless of checkout folder name.
+name: library-hold
+
+# Every service is profile-gated and run on demand — there is no long-running
+# container, so `docker compose up` intentionally starts nothing.
+# Drive everything through `docker compose run --rm cli <command>`.
+services:
+  # ── CLI (topup, history sync, holds, checkouts, cancel) ────────────────
+  # Secrets and library settings are loaded from the local .env file (see
+  # .env.example) via env_file so an outer shell .env cannot shadow them.
+  cli:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: library-hold:latest
+    profiles:
+      - cli
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - HOLD_LIMIT=${HOLD_LIMIT:-15}
+      - TOPUP_MIX=${TOPUP_MIX:-5}
+    volumes:
+      - library-hold-config:/home/node/.library-hold
+
+  # ── NYT auto-renewal ───────────────────────────────────────────────────
+  # Invoked explicitly or via cron:
+  #   docker compose --profile nyt run --rm nyt
+  nyt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: library-hold:latest
+    profiles:
+      - nyt
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - RENEW_CMD=nyt
+      - NYT_BROWSER_PROFILE=/nyt-profile
+    volumes:
+      - nyt-profile:/nyt-profile
+      - library-hold-config:/home/node/.library-hold
+
+  # ── WSJ auto-renewal ───────────────────────────────────────────────────
+  # Invoked explicitly or via cron:
+  #   docker compose --profile wsj run --rm wsj
+  wsj:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: library-hold:latest
+    profiles:
+      - wsj
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - RENEW_CMD=wsj
+      - WSJ_BROWSER_PROFILE=/wsj-profile
+    volumes:
+      - wsj-profile:/wsj-profile
+      - library-hold-config:/home/node/.library-hold
+
+volumes:
+  library-hold-config:
+  nyt-profile:
+  wsj-profile:

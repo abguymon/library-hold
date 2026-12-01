@@ -1,0 +1,37 @@
+{
+  "name": "library-hold",
+  "version": "2.0.0",
+  "description": "CLI for placing holds at Polaris PowerPAC public libraries, driven by a Hardcover queue",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/abguymon/library-hold.git"
+  },
+  "type": "module",
+  "bin": {
+    "library-hold": "dist/cli/index.js"
+  },
+  "scripts": {
+    "build": "tsc && cp -r data dist/",
+    "dev": "tsx cli/index.ts"
+  },
+  "dependencies": {
+    "commander": "^12.0.0",
+    "playwright": "^1.52.0",
+    "playwright-extra": "^4.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2",
+    "rebrowser-playwright": "^1.52.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "dist/",
+    "data/"
+  ]
+}

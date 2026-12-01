@@ -1,0 +1,9 @@
+node_modules
+dist
+library_hold/__pycache__
+*.pyc
+.git
+.env*
+README.md
+TASKS.md
+CLAUDE.md
