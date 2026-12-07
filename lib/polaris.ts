@@ -234,8 +234,42 @@ export async function closeSessions(): Promise<void> {
 }
 
 
+/** Latest main-frame navigation HTTP status seen on each Playwright page. */
+const lastDocStatus = new WeakMap<Page, number>();
+
+function trackDocStatus(page: Page): void {
+  page.on("response", (res) => {
+    if (res.request().isNavigationRequest() && res.frame() === page.mainFrame()) {
+      lastDocStatus.set(page, res.status());
+    }
+  });
+}
+
 /**
- * Navigate, retrying an aborted load.
+ * Inspect the current page (and optional `page.goto` response) for a Polaris
+ * server error: either an HTTP 5xx response or a redirect to `/polaris/error.aspx`
+ * (which IIS/ASP.NET sometimes serves with HTTP 200 even after a server crash).
+ */
+async function detectServerError(
+  page: Page,
+  resp?: { status(): number } | null,
+): Promise<HttpError | null> {
+  const status = resp?.status() ?? lastDocStatus.get(page) ?? 0;
+  const url = page.url();
+  const isErrorPage = /\/error\.aspx\b/i.test(url);
+  if (status < 500 && !isErrorPage) return null;
+
+  const title = clean(await page.title().catch(() => ""));
+  const detail = title ? `: ${title}` : "";
+  if (status >= 500) {
+    return new HttpError(status, `Polaris server error (HTTP ${status}${detail})`);
+  }
+  const code = status >= 400 ? status : 500;
+  return new HttpError(code, `Polaris error page at /polaris/error.aspx${detail}`);
+}
+
+/**
+ * Navigate, retrying an aborted load or a single transient 5xx blip.
  *
  * PowerPAC pages run their own client-side navigation on arrival (session and
  * `ctx` fix-ups, `__doPostBack`), and when that fires while our `goto` is still
@@ -248,13 +282,26 @@ async function gotoStable(page: Page, url: string, attempts = 5): Promise<void> 
   let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
     try {
-      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
+      lastDocStatus.delete(page);
+      const resp = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
+      const serverErr = await detectServerError(page, resp);
+      if (serverErr) throw serverErr;
       return;
     } catch (e) {
       lastErr = e;
-      if (!/ERR_ABORTED|interrupted by another navigation|Timeout|ERR_TIMED_OUT|ERR_CONNECTION/i.test(String(e))) {
+      const isServerErr = e instanceof HttpError && e.status >= 500;
+      if (
+        !isServerErr &&
+        !/ERR_ABORTED|interrupted by another navigation|Timeout|ERR_TIMED_OUT|ERR_CONNECTION/i.test(String(e))
+      ) {
         throw e;
       }
+      // On HTTP 5xx / error.aspx, retry once to ride out a brief IIS/proxy blip
+      // rather than burning all attempts (or waiting 30s for missing selectors).
+      if (isServerErr && i >= 1) {
+        throw e;
+      }
+      if (i + 1 >= attempts) break;
       // Blind backoff was not enough: on 2026-09-15 the 05:00 `history sync`
       // burned all three attempts inside one slow post-login redirect chain
       // and failed the run, while the 05:30 `topup` — same code, same card —
@@ -284,6 +331,8 @@ async function attemptLogin(
     // logon form after DOMContentLoaded, and anything typed before that lands can
     // be discarded — which is how a filled form still gets rejected as empty.
     await page.waitForLoadState("load").catch(() => {});
+    const postLoadErr = await detectServerError(page);
+    if (postLoadErr) throw postLoadErr;
     await page.waitForSelector("#textboxBarcodeUsername", { timeout: 30_000 });
     await page.waitForTimeout(500);
 
@@ -304,8 +353,11 @@ async function attemptLogin(
       return { ok: false, retryable: true, detail: "login form would not accept the credentials" };
     }
 
+    lastDocStatus.delete(page);
     await page.click("#buttonSubmit", { timeout: 45_000 });
     await page.waitForTimeout(2000);
+    const submitErr = await detectServerError(page);
+    if (submitErr) throw submitErr;
   } catch (e) {
     // Playwright timeouts / transient connection errors during a slow Polaris
     // load (observed on consecutive Friday 05:00/05:30 runs) must return a
@@ -327,6 +379,8 @@ async function attemptLogin(
     // ERR_ABORTED — which is exactly how the 2026-09-15 `history sync` died on
     // itemsout.aspx. Let the chain finish before calling the session ready.
     await page.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
+    const postLoginErr = await detectServerError(page);
+    if (postLoginErr) throw postLoginErr;
     return { ok: true, retryable: false, detail: "" };
   }
 
@@ -371,32 +425,37 @@ async function loginSession(cfg: Config, name: string, cardNumber: string, pin: 
     headless: process.env["POLARIS_HEADFUL"] ? false : true,
     channel: "chrome",
   });
-  const page = await (await browser.newContext()).newPage();
+  try {
+    const page = await (await browser.newContext()).newPage();
+    trackDocStatus(page);
 
-  const ATTEMPTS = 4;
-  let last = { ok: false, retryable: false, detail: "no attempt made" };
-  for (let i = 1; i <= ATTEMPTS; i++) {
-    last = await attemptLogin(page, cfg, cardNumber, pin);
-    if (last.ok) break;
-    if (!last.retryable) break;
-    // Log it: a silent retry hides a flake that is getting worse over time.
-    console.error(`  login attempt ${i}/${ATTEMPTS} for card "${name}" failed (${last.detail}) — retrying`);
-    await page.waitForTimeout(3000 * i);
-  }
+    const ATTEMPTS = 4;
+    let last = { ok: false, retryable: false, detail: "no attempt made" };
+    for (let i = 1; i <= ATTEMPTS; i++) {
+      last = await attemptLogin(page, cfg, cardNumber, pin);
+      if (last.ok) break;
+      if (!last.retryable) break;
+      // Log it: a silent retry hides a flake that is getting worse over time.
+      console.error(`  login attempt ${i}/${ATTEMPTS} for card "${name}" failed (${last.detail}) — retrying`);
+      await page.waitForTimeout(3000 * i);
+    }
 
-  if (!last.ok) {
+    if (!last.ok) {
+      const advice = last.retryable
+        // Don't send anyone to `login` over a flake — that was the wrong advice
+        // on 2026-09-08 and it cost a morning.
+        ? "This is usually transient (slow catalog load or empty-form flake); re-run before touching credentials."
+        : "Check the card number and PIN with `library-hold login`.";
+      throw new Error(`Library login failed for card "${name}": ${last.detail}. ${advice}`);
+    }
+
+    const s: Session = { browser, page, lock: Promise.resolve() };
+    sessions.set(name, s);
+    return s;
+  } catch (e) {
     await browser.close().catch(() => {});
-    const advice = last.retryable
-      // Don't send anyone to `login` over a flake — that was the wrong advice
-      // on 2026-09-08 and it cost a morning.
-      ? "This is usually transient (slow catalog load or empty-form flake); re-run before touching credentials."
-      : "Check the card number and PIN with `library-hold login`.";
-    throw new Error(`Library login failed for card "${name}": ${last.detail}. ${advice}`);
+    throw e;
   }
-
-  const s: Session = { browser, page, lock: Promise.resolve() };
-  sessions.set(name, s);
-  return s;
 }
 
 /** Session for the primary card. */
@@ -878,11 +937,14 @@ export async function placeHold(
     // The control is a `javascript:` href, so there is no reliable load event to
     // await — `waitForLoadState` resolves instantly against the page we're
     // already on and would race the navigation. Wait for the form itself.
+    lastDocStatus.delete(page);
     await link.click();
     const form = await page
       .waitForSelector("#buttonRequest", { timeout: 20_000 })
       .catch(() => null);
     if (!form) {
+      const serverErr = await detectServerError(page);
+      if (serverErr) throw serverErr;
       const body = clean(await page.innerText("body").catch(() => ""));
       const why = /already|limit|blocked|not permitted|cannot/i.exec(body)?.[0] ?? "no request form appeared";
       console.error(`Failed to place hold${titleStr}: ${why}`);
@@ -892,8 +954,11 @@ export async function placeHold(
     if (want) {
       await page.selectOption("#dropdownPickupOrgs", want).catch(() => {});
     }
+    lastDocStatus.delete(page);
     await page.click("#buttonRequest");
     await page.waitForTimeout(2500);
+    const submitErr = await detectServerError(page);
+    if (submitErr) throw submitErr;
 
     // One thing the grid cannot tell us: whether the hold we're about to find
     // is the one we just placed, or one that was already there. `holdsFor` only
@@ -977,8 +1042,11 @@ export async function cancelHold(cfg: Config, bibId: string): Promise<void> {
   // cancel died on a 30s "element is not visible" click timeout.
   const cancel = await page.$("a#linkbuttonCancel:visible, a:has-text('Cancel Selected'):visible");
   if (!cancel) throw new Error("Could not find the cancel control on the requests page");
+  lastDocStatus.delete(page);
   await Promise.all([page.waitForLoadState("domcontentloaded"), cancel.click()]);
   await page.waitForTimeout(1500);
+  const cancelErr = await detectServerError(page);
+  if (cancelErr) throw cancelErr;
 
   // "Cancel Selected" does not cancel anything — it swaps requests.aspx into a
   // confirmation step (same URL, grid replaced by a review list plus
@@ -989,8 +1057,11 @@ export async function cancelHold(cfg: Config, bibId: string): Promise<void> {
   if (!submit) {
     throw new Error("Cancel confirmation step did not appear (no #buttonCancelSubmit)");
   }
+  lastDocStatus.delete(page);
   await Promise.all([page.waitForLoadState("domcontentloaded"), submit.click()]);
   await page.waitForTimeout(1500);
+  const submitErr = await detectServerError(page);
+  if (submitErr) throw submitErr;
 
   // Confirm by re-reading the grid, for the same reason `placeHold` does: the
   // page's own wording is not a contract, and a cancel that silently no-ops
